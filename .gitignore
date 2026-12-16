@@ -1,0 +1,39 @@
+# Compilación Rust / Cargo
+target/
+**/*.rs.bk
+Cargo.lock
+
+# Artefactos de distribución, AppImages, archivos comprimidos y cachés locales
+dist-svicide/
+*.AppImage
+*.squashfs
+*.tar.gz
+*.tar.xz
+*.zip
+*.7z
+*.nupkg
+runtime-x86_64
+SHA256SUMS
+
+# Binarios y librerías gráficas / DLLs pesadas sueltas en el árbol
+*.exe
+*.dll
+*.so
+*.so.*
+*.dylib
+*.a
+*.lib
+*.obj
+*.pdb
+
+# Temporales, logs y editores/OS
+*.log
+*.tmp
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+release/

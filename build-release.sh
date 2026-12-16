@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VERSION="${1:-1.0.0}"
+REPO="$HOME/src/svicide"
+DIST="$HOME/dist-svicide"
+APPDIR="$DIST/sVIcide.AppDir"
+WINDIR="$DIST/sVIcide-windows"
+RT="$DIST/runtime-x86_64"
+SQFS="$DIST/sVIcide.squashfs"
+
+nix-shell -p rustup pkgsCross.mingwW64.buildPackages.gcc pkgsCross.mingwW64.windows.pthreads squashfsTools curl jq gnutar gzip zip coreutils findutils --run "
+set -euo pipefail
+export RUSTUP_HOME=\"\$HOME/.rustup\"
+export CARGO_HOME=\"\${CARGO_HOME:-\$HOME/.cargo}\"
+
+mkdir -p \"$APPDIR/usr/bin\" \"$WINDIR\"
+
+echo '==> [1/4] Compilando binario nativo Linux (release)...'
+cargo build --release --manifest-path \"$REPO/apps/launcher/Cargo.toml\"
+cp -f \"$REPO/target/release/svicide-launcher\" \"$APPDIR/usr/bin/svicide-launcher\"
+chmod +x \"$APPDIR/usr/bin/svicide-launcher\"
+tar -czf \"$DIST/sVIcide-${VERSION}-linux-x86_64.tar.gz\" -C \"$DIST\" \"sVIcide.AppDir\"
+
+echo '==> [2/4] Compilando ejecutable nativo Windows (x86_64-pc-windows-gnu)...'
+rustup target add x86_64-pc-windows-gnu >/dev/null
+PTHREAD_LIB=\"\$(find /nix/store -maxdepth 3 -name 'libpthread*.a' 2>/dev/null | xargs -r dirname | head -n 1)\"
+CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
+RUSTFLAGS=\"\${PTHREAD_LIB:+-L native=\$PTHREAD_LIB}\" \
+  cargo build --release --target x86_64-pc-windows-gnu --manifest-path \"$REPO/apps/launcher/Cargo.toml\"
+cp -f \"$REPO/target/x86_64-pc-windows-gnu/release/svicide-launcher.exe\" \"$WINDIR/svicide-launcher.exe\"
+rm -f \"$DIST/sVIcide-${VERSION}-windows-x86_64.zip\"
+(cd \"$DIST\" && zip -rq \"sVIcide-${VERSION}-windows-x86_64.zip\" \"sVIcide-windows\")
+
+echo '==> [3/4] Generando AppImage Type 2...'
+if [ ! -s \"$RT\" ]; then
+  echo '    Descargando runtime-x86_64 oficial...'
+  URL=\$(curl -fsSL 'https://api.github.com/repos/AppImage/type2-runtime/releases/latest' | jq -r '.assets[] | select(.name == \"runtime-x86_64\") | .browser_download_url' | head -n 1)
+  test -n \"\$URL\"
+  curl -fsSL \"\$URL\" -o \"$RT\"
+  chmod +x \"$RT\"
+fi
+
+mksquashfs \"$APPDIR\" \"$SQFS\" -root-owned -noappend -b 1048576 -comp zstd >/dev/null
+cat \"$RT\" \"$SQFS\" > \"$DIST/sVIcide-${VERSION}-x86_64.AppImage\"
+chmod +x \"$DIST/sVIcide-${VERSION}-x86_64.AppImage\"
+rm -f \"$SQFS\"
+
+echo '==> [4/4] Generando SHA256SUMS y verificando artefactos en $DIST:'
+(
+  cd \"$DIST\"
+  sha256sum \"sVIcide-${VERSION}-x86_64.AppImage\" \
+            \"sVIcide-${VERSION}-linux-x86_64.tar.gz\" \
+            \"sVIcide-${VERSION}-windows-x86_64.zip\" > SHA256SUMS
+  sha256sum -c SHA256SUMS
+)
+ls -lh \"$DIST/sVIcide-${VERSION}-linux-x86_64.tar.gz\" \
+       \"$DIST/sVIcide-${VERSION}-windows-x86_64.zip\" \
+       \"$DIST/sVIcide-${VERSION}-x86_64.AppImage\" \
+       \"$DIST/SHA256SUMS\"
+"
