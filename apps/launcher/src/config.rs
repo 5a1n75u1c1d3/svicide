@@ -802,12 +802,16 @@ impl SvicideConfig {
                     let mut c = Command::new(exe);
                     c.current_dir(&rt_root);
                     if prepare_only {
-                        c.arg("--prepare");
+                        c.arg("prepare-shaders");
+                    } else {
+                        c.arg("run")
+                            .arg("--execute")
+                            .args(["--console", &self.console_profile])
+                            .arg(game_dir);
+                        if self.skip_intro {
+                            c.args(["--", "-skipToIIS"]);
+                        }
                     }
-                    if !self.skip_intro {
-                        c.arg("--intro");
-                    }
-                    c.args(["--console", &self.console_profile]).arg(game_dir);
                     c
                 };
                 #[cfg(not(target_os = "windows"))]
@@ -902,6 +906,11 @@ impl SvicideConfig {
                     let rt_root = PathBuf::from(self.svicide_runtime_dir.trim());
                     let mut c = Command::new(self.svicide_exe_path());
                     c.current_dir(&rt_root);
+                    if prepare_only {
+                        c.arg("prepare-shaders");
+                    } else {
+                        c.arg("run").arg("--execute");
+                    }
                     c
                 };
                 #[cfg(not(target_os = "windows"))]
