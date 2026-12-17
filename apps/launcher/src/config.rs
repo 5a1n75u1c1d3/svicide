@@ -101,9 +101,16 @@ fn default_true() -> bool {
 }
 
 fn default_svicide_runtime_dir() -> String {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if dir.join("svicide-runtime.exe").is_file() || dir.join("build-info.json").is_file() {
+                return dir.to_string_lossy().into_owned();
+            }
+        }
+    }
     env::var("HOME")
-        .map(|h| format!("{h}/Downloads/victory-bogdy-v2.4"))
-        .unwrap_or_else(|_| "victory-bogdy-v2.4".into())
+        .map(|h| format!("{h}/Downloads/sVIcide-1.0.0"))
+        .unwrap_or_else(|_| "sVIcide-1.0.0".into())
 }
 
 fn default_larp_bin_dir() -> String {
@@ -265,8 +272,8 @@ pub fn config_dir() -> PathBuf {
 
 pub fn default_svicide_data_dir() -> PathBuf {
     env::var("HOME")
-        .map(|h| PathBuf::from(h).join(".local/share/victory-bogdy"))
-        .unwrap_or_else(|_| PathBuf::from("victory-bogdy-data"))
+        .map(|h| PathBuf::from(h).join(".local/share/svicide"))
+        .unwrap_or_else(|_| PathBuf::from("svicide-data"))
 }
 
 pub fn open_path_in_os(path: &Path) -> Result<(), String> {
@@ -558,7 +565,14 @@ impl SvicideConfig {
     }
 
     pub fn svicide_exe_path(&self) -> PathBuf {
-        PathBuf::from(self.svicide_runtime_dir.trim()).join("victory-amd.exe")
+        let dir = PathBuf::from(self.svicide_runtime_dir.trim());
+        let primary = dir.join("svicide-runtime.exe");
+        if primary.is_file() {
+            primary
+        } else {
+            let legacy = dir.join("victory-amd.exe");
+            if legacy.is_file() { legacy } else { primary }
+        }
     }
 
     pub fn larp_exe_path(&self) -> PathBuf {
@@ -576,7 +590,7 @@ impl SvicideConfig {
     pub fn effective_cache_dir(&self) -> PathBuf {
         if self.cache_dir.trim().is_empty() {
             env::var("HOME")
-                .map(|h| PathBuf::from(h).join(".cache/victory-bogdy"))
+                .map(|h| PathBuf::from(h).join(".cache/svicide"))
                 .unwrap_or_else(|_| config_dir().join("cache"))
         } else {
             PathBuf::from(self.cache_dir.trim())

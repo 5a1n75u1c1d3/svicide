@@ -518,7 +518,7 @@ impl LauncherApp {
             theme::option_row(
                 ui,
                 "Menú F2 (Trainer / Mods)",
-                "Habilita el menú nativo en juego (ViceHook.dll + BogdyMenu.asi) con la tecla F2.",
+                "Habilita el menú nativo en juego (ViceHook.dll + sVIcideMenu.asi) con la tecla F2.",
                 !self.cfg.svicide_menu_f2,
                 None,
                 |ui| theme::toggle_pill(ui, &mut self.cfg.svicide_menu_f2, "Off", "On (F2)"),
@@ -853,11 +853,11 @@ impl LauncherApp {
                     ui.add(egui::TextEdit::singleline(&mut self.cfg.larp_bin_dir).desired_width(280.0));
                 });
                 ui.add_space(5.0);
-                theme::option_row(ui, "Carpeta de datos y settings.ini", "Vacío = ~/.local/share/victory-bogdy", !self.cfg.data_dir.is_empty(), None, |ui| {
+                theme::option_row(ui, "Carpeta de datos y settings.ini", "Vacío = ~/.local/share/svicide", !self.cfg.data_dir.is_empty(), None, |ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.cfg.data_dir).desired_width(280.0));
                 });
                 ui.add_space(5.0);
-                theme::option_row(ui, "Carpeta caché de shaders", "Vacío = ~/.cache/victory-bogdy", !self.cfg.cache_dir.is_empty(), None, |ui| {
+                theme::option_row(ui, "Carpeta caché de shaders", "Vacío = ~/.cache/svicide", !self.cfg.cache_dir.is_empty(), None, |ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.cfg.cache_dir).desired_width(280.0));
                 });
             }
@@ -891,7 +891,7 @@ impl LauncherApp {
                 ui.add_space(12.0);
 
                 let rt_dir = PathBuf::from(self.cfg.svicide_runtime_dir.trim());
-                let exe_p = rt_dir.join("victory-amd.exe");
+                let exe_p = self.cfg.svicide_exe_path();
                 theme::option_row(
                     ui,
                     "sVIcide 1.0.0 Runtime (ejecutable + build-info.json)",
@@ -908,28 +908,29 @@ impl LauncherApp {
                 ui.add_space(6.0);
 
                 let comp_p = rt_dir.join("d3dcompiler_47.dll");
+                let comp_sub = if comp_p.is_file() {
+                    "Instalado y verificado junto al runtime.".to_string()
+                } else if let Some(ref p_txt) = self.downloader.progress_text {
+                    p_txt.clone()
+                } else {
+                    "Requerido para compilar shaders DXIL bajo Wine/Proton.".to_string()
+                };
                 theme::option_row(
                     ui,
-                    "Compilador de shaders Microsoft (d3dcompiler_47.dll)",
-                    "Requerido para compilar shaders DXIL bajo Wine/Proton.",
+                    "Compilador de shaders (d3dcompiler_47.dll)",
+                    &comp_sub,
                     comp_p.is_file(),
                     None,
                     |ui| {
-                        if !self.missing_reqs.is_empty() {
-                            ui.add_space(6.0);
-                            for req in self.missing_reqs.clone() {
-                                ui.horizontal(|ui| {
-                                    ui.label(format!("Falta {}: {}", req.label, req.reason));
-                                    let can_dl = self.downloader.active_id.is_none();
-                                    if ui.add_enabled(can_dl, egui::Button::new("Descargar / Instalar")).clicked() {
-                                        let base = PathBuf::from(self.cfg.svicide_runtime_dir.trim());
-                                        self.downloader.start_download(&base, req);
-                                    }
-                                });
+                        if !comp_p.is_file() {
+                            if let Some(req) = self.missing_reqs.first().cloned() {
+                                let can_dl = self.downloader.active_id.is_none();
+                                if ui.add_enabled(can_dl, egui::Button::new("Descargar")).on_hover_text(req.reason).clicked() {
+                                    self.downloader.start_download(&rt_dir, req);
+                                }
                             }
                         }
-                        if let Some(ref p_txt) = self.downloader.progress_text { ui.label(p_txt); }
-                        if ui.button("Instalar / Verificar").clicked() {
+                        if ui.button("Verificar").clicked() {
                             self.install_d3dcompiler();
                         }
                     },
@@ -937,7 +938,11 @@ impl LauncherApp {
 
                 ui.add_space(6.0);
 
-                let mod_asi = rt_dir.join("mods/BogdyMenu.asi");
+                let mod_asi = ["mods/sVIcideMenu.asi", "mods/BogdyMenu.asi", "mods_disabled/sVIcideMenu.asi", "mods_disabled/BogdyMenu.asi"]
+                    .iter()
+                    .map(|rel| rt_dir.join(rel))
+                    .find(|p| p.is_file())
+                    .unwrap_or_else(|| rt_dir.join("mods/sVIcideMenu.asi"));
                 theme::option_row(
                     ui,
                     "sVIcide Mod Menu (Tecla F2)",
