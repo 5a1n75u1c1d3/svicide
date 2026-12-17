@@ -807,7 +807,7 @@ impl SvicideConfig {
                         c.arg("run")
                             .arg("--execute")
                             .args(["--console", &self.console_profile])
-                            .arg(game_dir);
+                            .arg(&game_path);
                         if self.skip_intro {
                             c.args(["--", "-skipToIIS"]);
                         }
@@ -909,7 +909,7 @@ impl SvicideConfig {
                     if prepare_only {
                         c.arg("prepare-shaders");
                     } else {
-                        c.arg("run").arg("--execute");
+                        c.arg("run").arg("--execute").args(["--console", &self.console_profile]).arg(&game_path);
                     }
                     c
                 };
