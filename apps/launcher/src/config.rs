@@ -796,15 +796,33 @@ impl SvicideConfig {
         let mut cmd = match self.backend {
             EngineBackend::SvicideRuntime => {
                 let rt_root = PathBuf::from(self.svicide_runtime_dir.trim());
-                let mut c = Command::new("bash");
-                c.current_dir(&rt_root).arg(&runner);
-                if prepare_only {
-                    c.arg("--prepare");
-                }
-                if !self.skip_intro {
-                    c.arg("--intro");
-                }
-                c.args(["--console", &self.console_profile]).arg(game_dir);
+                #[cfg(target_os = "windows")]
+                let mut c = {
+                    let exe = self.svicide_exe_path();
+                    let mut c = Command::new(exe);
+                    c.current_dir(&rt_root);
+                    if prepare_only {
+                        c.arg("--prepare");
+                    }
+                    if !self.skip_intro {
+                        c.arg("--intro");
+                    }
+                    c.args(["--console", &self.console_profile]).arg(game_dir);
+                    c
+                };
+                #[cfg(not(target_os = "windows"))]
+                let mut c = {
+                    let mut c = Command::new("bash");
+                    c.current_dir(&rt_root).arg(&runner);
+                    if prepare_only {
+                        c.arg("--prepare");
+                    }
+                    if !self.skip_intro {
+                        c.arg("--intro");
+                    }
+                    c.args(["--console", &self.console_profile]).arg(game_dir);
+                    c
+                };
 
                 c.env("VICTORY_GAME_DIR", game_dir)
                     .env("VICTORY_LINUX_DATA", &data_dir)
@@ -859,22 +877,43 @@ impl SvicideConfig {
                 if self.skip_intro {
                     larp_args.push("-skipToIIS".into());
                 }
-                let home = env::var("HOME").unwrap_or_else(|_| ".".into());
-                let mut c = Command::new("umu-run");
-                c.current_dir(&bin_dir)
-                    .arg(&runner)
-                    .args(&larp_args)
-                    .env("WINEPREFIX", format!("{home}/.local/share/wineprefixes/larp-orig"))
-                    .env("PROTONPATH", "Proton - Experimental");
+                #[cfg(target_os = "windows")]
+                let c = {
+                    let mut c = Command::new(&runner);
+                    c.current_dir(&bin_dir).args(&larp_args);
+                    c
+                };
+                #[cfg(not(target_os = "windows"))]
+                let c = {
+                    let home = env::var("HOME").unwrap_or_else(|_| ".".into());
+                    let mut c = Command::new("umu-run");
+                    c.current_dir(&bin_dir)
+                        .arg(&runner)
+                        .args(&larp_args)
+                        .env("WINEPREFIX", format!("{home}/.local/share/wineprefixes/larp-orig"))
+                        .env("PROTONPATH", "Proton - Experimental");
+                    c
+                };
                 c
             }
             EngineBackend::SvicideHybrid => {
-                let home = env::var("HOME").unwrap_or_else(|_| ".".into());
-                let base_dir = PathBuf::from(&home).join("src/svicide");
-                let mut c = Command::new("bash");
-                c.current_dir(&base_dir)
-                    .env("WINEPREFIX", format!("{home}/.local/share/wineprefixes/svicide"))
-                    .arg(&runner);
+                #[cfg(target_os = "windows")]
+                let mut c = {
+                    let rt_root = PathBuf::from(self.svicide_runtime_dir.trim());
+                    let mut c = Command::new(self.svicide_exe_path());
+                    c.current_dir(&rt_root);
+                    c
+                };
+                #[cfg(not(target_os = "windows"))]
+                let mut c = {
+                    let home = env::var("HOME").unwrap_or_else(|_| ".".into());
+                    let base_dir = PathBuf::from(&home).join("src/svicide");
+                    let mut c = Command::new("bash");
+                    c.current_dir(&base_dir)
+                        .env("WINEPREFIX", format!("{home}/.local/share/wineprefixes/svicide"))
+                        .arg(&runner);
+                    c
+                };
                 if prepare_only {
                     c.arg("--prepare").arg("balanced").arg(&game_path);
                 } else {
