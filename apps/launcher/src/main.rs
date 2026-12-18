@@ -3,17 +3,23 @@ mod config;
 mod downloader;
 mod theme;
 
+#[cfg(target_os = "windows")]
+use config::check_windows_runtime_deps;
 use config::{
-    detect_amd_gpu, open_path_in_os, EngineBackend, GpuSummary, MainTab, SettingsSub, SvicideConfig,
-    VramProfile,
+    append_launcher_log, detect_amd_gpu, launcher_log_path, open_path_in_os, open_url_in_os,
+    EngineBackend, GpuSummary, MainTab, SettingsSub, SvicideConfig, VramProfile,
 };
 use eframe::egui::{self, Color32, Margin, RichText, Stroke};
 use std::{
-    env, fs,
-    io::{BufRead, BufReader},
+    env,
+    fs::{self, OpenOptions},
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Child, Command},
-    sync::mpsc::{self, Receiver},
+    process::{Child, ExitStatus},
+    sync::{
+        mpsc::{self, Receiver},
+        Arc, Mutex,
+    },
     thread,
 };
 
@@ -27,6 +33,7 @@ struct LauncherApp {
     console_out: String,
     child: Option<Child>,
     log_rx: Option<Receiver<String>>,
+    active_runtime_log: Option<PathBuf>,
     downloader: downloader::DownloaderController,
     missing_reqs: Vec<downloader::MissingRequirement>,
 }
@@ -38,9 +45,12 @@ impl Default for LauncherApp {
         let last_saved = cfg.clone();
         let gpu = detect_amd_gpu();
         let intro = format!(
-            "[sVIcide 1.0.0] GPU: {} | F10 = Menú gráfico | F9 = FPS | F2 = sVIcide Menu\n",
-            gpu.label
+            "[sVIcide 1.0.0] GPU: {} | F10 = Menú gráfico | F9 = FPS | F2 = sVIcide Menu | Runtime: {} | Log: {}\n",
+            gpu.label,
+            cfg.svicide_runtime_dir,
+            launcher_log_path().display()
         );
+        append_launcher_log(intro.trim_end());
         Self {
             cfg,
             last_saved,
@@ -51,10 +61,40 @@ impl Default for LauncherApp {
             console_out: intro,
             child: None,
             log_rx: None,
+            active_runtime_log: None,
             downloader: downloader::DownloaderController::new(),
             missing_reqs,
         }
     }
+}
+
+fn format_exit_status(status: ExitStatus) -> (String, Option<&'static str>) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(code) = status.code() {
+            let u = code as u32;
+            let hint = match u {
+                0xC000_0135 => Some("STATUS_DLL_NOT_FOUND: falta una DLL (generalmente Visual C++ Redistributable x64: MSVCP140/VCRUNTIME140/VCRUNTIME140_1, o DLLs de D3D12/fsr/SDL3)."),
+                0xC000_007B => Some("STATUS_INVALID_IMAGE_FORMAT: DLL corrupta o incompatible x86/x64."),
+                0xC000_0005 => Some("STATUS_ACCESS_VIOLATION: fallo de memoria o del controlador GPU."),
+                0xC000_0409 => Some("STATUS_STACK_BUFFER_OVERRUN: cierre abrupto interno (fail-fast)."),
+                0xC000_0142 => Some("STATUS_DLL_INIT_FAILED: falló la inicialización de una DLL."),
+                0xC000_013A => Some("STATUS_CONTROL_C_EXIT: interrumpido por Ctrl+C o cierre de consola."),
+                _ => None,
+            };
+            return (format!("código {code} (0x{u:08X})"), hint);
+        }
+    }
+    (format!("{status}"), None)
+}
+
+#[cfg(target_os = "windows")]
+fn show_windows_error_popup(title: &str, body: &str) {
+    let _ = rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title(title)
+        .set_description(body)
+        .show();
 }
 
 impl LauncherApp {
@@ -62,110 +102,201 @@ impl LauncherApp {
         let line = msg.as_ref();
         self.status = line.to_string();
         self.console_out.push_str(&format!("{line}\n"));
+        append_launcher_log(line);
     }
 
     fn install_d3dcompiler(&mut self) {
-        let setup_sh = PathBuf::from(self.cfg.svicide_runtime_dir.trim()).join("linux/setup.sh");
-        if !setup_sh.is_file() {
-            self.log_msg(format!("[!] No se encontró {}", setup_sh.display()));
-            return;
-        }
-        self.log_msg("[+] Instalando d3dcompiler_47.dll (Microsoft Windows SDK x64)...");
-        let cmd_str = format!(
-            "nix-shell -p curl cabextract python3 --run \"bash '{}' --install-compiler\"",
-            setup_sh.display()
-        );
-        match Command::new("bash").args(["-c", &cmd_str]).output() {
-            Ok(out) => {
-                let s = String::from_utf8_lossy(&out.stdout);
-                let e = String::from_utf8_lossy(&out.stderr);
-                if !s.trim().is_empty() {
-                    self.console_out.push_str(&s);
-                }
-                if !e.trim().is_empty() {
-                    self.console_out.push_str(&e);
-                }
-                if out.status.success() {
-                    self.log_msg("[+] d3dcompiler_47.dll verificado e instalado.");
-                } else {
-                    self.log_msg("[!] Revisar salida en Console al instalar d3dcompiler_47.dll.");
-                }
+        let rt_dir = PathBuf::from(self.cfg.svicide_runtime_dir.trim());
+        #[cfg(target_os = "windows")]
+        {
+            let missing = check_windows_runtime_deps(&rt_dir);
+            if missing.is_empty() {
+                self.log_msg("[+] Runtime, DLLs (D3D12/FSR/SDL3/d3dcompiler_47) y Visual C++ x64 verificados OK.");
+            } else {
+                let body = format!("Faltan dependencias en Windows:\n- {}", missing.join("\n- "));
+                self.log_msg(format!("[!] {body}"));
+                show_windows_error_popup("sVIcide — Dependencias faltantes", &body);
             }
-            Err(err) => self.log_msg(format!("[!] Error ejecutando setup.sh: {err}")),
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            use std::process::Command;
+            let setup_sh = rt_dir.join("linux/setup.sh");
+            if !setup_sh.is_file() {
+                self.log_msg(format!("[!] No se encontró {}", setup_sh.display()));
+                return;
+            }
+            self.log_msg("[+] Instalando d3dcompiler_47.dll (Microsoft Windows SDK x64)...");
+            let cmd_str = format!(
+                "nix-shell -p curl cabextract python3 --run \"bash '{}' --install-compiler\"",
+                setup_sh.display()
+            );
+            match Command::new("bash").args(["-c", &cmd_str]).output() {
+                Ok(out) => {
+                    let s = String::from_utf8_lossy(&out.stdout);
+                    let e = String::from_utf8_lossy(&out.stderr);
+                    if !s.trim().is_empty() {
+                        self.console_out.push_str(&s);
+                    }
+                    if !e.trim().is_empty() {
+                        self.console_out.push_str(&e);
+                    }
+                    if out.status.success() {
+                        self.log_msg("[+] d3dcompiler_47.dll verificado e instalado.");
+                    } else {
+                        self.log_msg("[!] Revisar salida en Console al instalar d3dcompiler_47.dll.");
+                    }
+                }
+                Err(err) => self.log_msg(format!("[!] Error ejecutando setup.sh: {err}")),
+            }
         }
     }
 
     fn run_action(&mut self, prepare_shaders: bool) {
         self.cfg.save();
         self.last_saved = self.cfg.clone();
-        match self.cfg.build_command(prepare_shaders) {
-            Ok(mut cmd) => match cmd.spawn() {
-                Ok(mut ch) => {
-                    let (tx, rx) = mpsc::channel::<String>();
-                    if let Some(out) = ch.stdout.take() {
-                        let tx_out = tx.clone();
-                        thread::spawn(move || {
-                            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                                let _ = tx_out.send(line);
-                            }
-                        });
+        match self.cfg.build_command_with_log(prepare_shaders) {
+            Ok((mut cmd, cmd_desc, runtime_log)) => {
+                self.log_msg(format!("[CMD] {cmd_desc}"));
+                self.log_msg(format!("[LOG] Motor: {}", runtime_log.display()));
+                match cmd.spawn() {
+                    Ok(mut ch) => {
+                        let pipe_path = PathBuf::from(format!("{}.pipe.log", runtime_log.display()));
+                        let pipe_file = Arc::new(Mutex::new(
+                            OpenOptions::new().create(true).append(true).open(&pipe_path).ok(),
+                        ));
+                        let (tx, rx) = mpsc::channel::<String>();
+                        if let Some(out) = ch.stdout.take() {
+                            let tx_out = tx.clone();
+                            let pf = Arc::clone(&pipe_file);
+                            thread::spawn(move || {
+                                for line in BufReader::new(out).lines().map_while(Result::ok) {
+                                    if let Ok(mut guard) = pf.lock() {
+                                        if let Some(f) = guard.as_mut() {
+                                            let _ = writeln!(f, "[OUT] {line}");
+                                            let _ = f.flush();
+                                        }
+                                    }
+                                    append_launcher_log(&format!("[OUT] {line}"));
+                                    let _ = tx_out.send(line);
+                                }
+                            });
+                        }
+                        if let Some(err) = ch.stderr.take() {
+                            let tx_err = tx;
+                            let pf = Arc::clone(&pipe_file);
+                            thread::spawn(move || {
+                                for line in BufReader::new(err).lines().map_while(Result::ok) {
+                                    if let Ok(mut guard) = pf.lock() {
+                                        if let Some(f) = guard.as_mut() {
+                                            let _ = writeln!(f, "[ERR] {line}");
+                                            let _ = f.flush();
+                                        }
+                                    }
+                                    append_launcher_log(&format!("[ERR] {line}"));
+                                    let _ = tx_err.send(line);
+                                }
+                            });
+                        }
+                        self.log_rx = Some(rx);
+                        self.active_runtime_log = Some(runtime_log);
+                        self.child = Some(ch);
+                        let engine_lbl = match self.cfg.backend {
+                            EngineBackend::SvicideRuntime => "sVIcide 1.0.0",
+                            EngineBackend::OrigLarp => "larp.exe (Base)",
+                            EngineBackend::SvicideHybrid => "sVIcide Local",
+                        };
+                        let msg = if prepare_shaders {
+                            format!("[+] Preparando shaders y pipelines ({engine_lbl})...")
+                        } else {
+                            format!("[+] Ejecutando juego ({engine_lbl})...")
+                        };
+                        self.log_msg(msg);
                     }
-                    if let Some(err) = ch.stderr.take() {
-                        let tx_err = tx;
-                        thread::spawn(move || {
-                            for line in BufReader::new(err).lines().map_while(Result::ok) {
-                                let _ = tx_err.send(line);
-                            }
-                        });
+                    Err(e) => {
+                        let msg = format!(
+                            "Error al lanzar proceso: {e}\nLog: {}",
+                            launcher_log_path().display()
+                        );
+                        self.log_msg(format!("[!] {msg}"));
+                        #[cfg(target_os = "windows")]
+                        show_windows_error_popup("sVIcide — Error al lanzar proceso", &msg);
                     }
-                    self.log_rx = Some(rx);
-                    self.child = Some(ch);
-                    let engine_lbl = match self.cfg.backend {
-                        EngineBackend::SvicideRuntime => "sVIcide 1.0.0",
-                        EngineBackend::OrigLarp => "larp.exe (Base)",
-                        EngineBackend::SvicideHybrid => "sVIcide Local",
-                    };
-                    let msg = if prepare_shaders {
-                        format!("[+] Preparando shaders y pipelines ({engine_lbl})...")
-                    } else {
-                        format!("[+] Ejecutando juego ({engine_lbl})...")
-                    };
-                    self.log_msg(msg);
                 }
-                Err(e) => self.log_msg(format!("[!] Error al lanzar proceso: {e}")),
-            },
-            Err(e) => self.log_msg(format!("[!] {e}")),
+            }
+            Err(e) => {
+                self.log_msg(format!("[!] {e}"));
+                #[cfg(target_os = "windows")]
+                {
+                    let body = format!("{e}\n\nLog: {}", launcher_log_path().display());
+                    show_windows_error_popup("sVIcide — No se pudo iniciar", &body);
+                }
+            }
         }
     }
 
-    fn poll_process(&mut self, ctx: &egui::Context) {
+    fn drain_log_rx(&mut self) -> bool {
+        let mut got_lines = false;
         if let Some(rx) = &self.log_rx {
-            let mut got_lines = false;
             while let Ok(line) = rx.try_recv() {
                 self.console_out.push_str(&line);
                 self.console_out.push('\n');
                 got_lines = true;
             }
-            if got_lines {
-                if self.console_out.len() > 64_000 {
-                    let cut = self.console_out.len() - 48_000;
-                    self.console_out.drain(..cut);
-                }
-                ctx.request_repaint();
+        }
+        if got_lines && self.console_out.len() > 64_000 {
+            let mut cut = self.console_out.len() - 48_000;
+            while !self.console_out.is_char_boundary(cut) {
+                cut += 1;
             }
+            self.console_out.drain(..cut);
+        }
+        got_lines
+    }
+
+    fn poll_process(&mut self, ctx: &egui::Context) {
+        if self.drain_log_rx() {
+            ctx.request_repaint();
         }
 
-        let mut exited = None;
+        let mut exited: Option<(String, bool, Option<&'static str>)> = None;
         if let Some(ch) = &mut self.child {
             match ch.try_wait() {
-                Ok(Some(code)) => exited = Some(format!("[+] Proceso finalizado ({code}).")),
+                Ok(Some(status)) => {
+                    let (desc, hint) = format_exit_status(status);
+                    let msg = match hint {
+                        Some(h) => format!("[+] Proceso finalizado ({desc}). {h}"),
+                        None => format!("[+] Proceso finalizado ({desc})."),
+                    };
+                    exited = Some((msg, !status.success(), hint));
+                }
                 Ok(None) => ctx.request_repaint(),
-                Err(e) => exited = Some(format!("[!] Error supervisando proceso: {e}")),
+                Err(e) => exited = Some((format!("[!] Error supervisando proceso: {e}"), true, None)),
             }
         }
-        if let Some(msg) = exited {
+        if let Some((msg, failed, _hint)) = exited {
+            self.drain_log_rx();
             self.child = None;
-            self.log_msg(msg);
+            let rt_log = self.active_runtime_log.clone();
+            self.log_msg(&msg);
+            if failed {
+                #[cfg(target_os = "windows")]
+                {
+                    let tail: Vec<&str> = self.console_out.lines().rev().take(12).collect();
+                    let tail_txt: String = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+                    let rt_info = rt_log
+                        .as_ref()
+                        .map(|p| format!("\nLog motor: {}\nSalida stdout/stderr: {}.pipe.log", p.display(), p.display()))
+                        .unwrap_or_default();
+                    let body = format!(
+                        "{msg}\nLog launcher: {}{rt_info}\n\nÚltimas líneas:\n{tail_txt}",
+                        launcher_log_path().display()
+                    );
+                    show_windows_error_popup("sVIcide — Proceso terminado con error", &body);
+                }
+                let _ = rt_log;
+            }
+            ctx.request_repaint();
         }
     }
 
@@ -288,16 +419,10 @@ impl LauncherApp {
                         .on_hover_text("https://ko-fi.com/suicidio")
                         .clicked()
                     {
-                        let _ = Command::new("sh")
-                            .env_remove("LD_LIBRARY_PATH")
-                            .args([
-                                "-c",
-                                "xdg-open \"$1\" >/dev/null 2>&1 || gio open \"$1\" >/dev/null 2>&1 || firefox \"$1\" >/dev/null 2>&1",
-                                "_",
-                                "https://ko-fi.com/suicidio",
-                            ])
-                            .spawn();
-                        self.log_msg("[+] Abriendo https://ko-fi.com/suicidio");
+                        match open_url_in_os("https://ko-fi.com/suicidio") {
+                            Ok(()) => self.log_msg("[+] Abriendo https://ko-fi.com/suicidio"),
+                            Err(e) => self.log_msg(format!("[!] {e}")),
+                        }
                     }
                 });
             });

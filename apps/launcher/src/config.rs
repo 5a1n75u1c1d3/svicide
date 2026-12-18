@@ -1,9 +1,94 @@
 use serde::{Deserialize, Serialize};
 use std::{
-    env, fs,
+    env,
+    fs::{self, OpenOptions},
+    io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::{SystemTime, UNIX_EPOCH},
 };
+
+#[cfg(target_os = "windows")]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(target_os = "windows")]
+pub fn apply_no_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn apply_no_window(_cmd: &mut Command) {}
+
+pub fn unix_ts() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn launcher_log_path() -> PathBuf {
+    let d = config_dir().join("logs");
+    let _ = fs::create_dir_all(&d);
+    d.join("launcher.log")
+}
+
+pub fn append_launcher_log(line: &str) {
+    let path = launcher_log_path();
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "[{}] {}", unix_ts(), line);
+    }
+}
+
+fn file_non_empty(path: &Path) -> bool {
+    path.is_file() && path.metadata().map(|m| m.len() > 0).unwrap_or(false)
+}
+
+pub fn check_windows_runtime_deps(rt_root: &Path) -> Vec<String> {
+    let mut missing = Vec::new();
+    let has_engine = file_non_empty(&rt_root.join("victory-amd.exe"))
+        || file_non_empty(&rt_root.join("svicide-runtime.exe"));
+    if !has_engine {
+        missing.push(format!(
+            "victory-amd.exe (o svicide-runtime.exe) en {}",
+            rt_root.display()
+        ));
+    }
+    let required_rel: [&[&str]; 6] = [
+        &["D3D12", "D3D12Core.dll"],
+        &["fsr", "amd_fidelityfx_loader_dx12.dll"],
+        &["fsr", "amd_fidelityfx_upscaler_dx12.dll"],
+        &["fsr", "amd_fidelityfx_framegeneration_dx12.dll"],
+        &["SDL3.dll"],
+        &["d3dcompiler_47.dll"],
+    ];
+    for parts in required_rel {
+        let mut p = rt_root.to_path_buf();
+        for seg in parts {
+            p.push(seg);
+        }
+        if !file_non_empty(&p) {
+            missing.push(parts.join("\\"));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let sys_root = env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let sys32 = PathBuf::from(sys_root).join("System32");
+        let vc_dlls = ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"];
+        let vc_missing: Vec<&str> = vc_dlls
+            .into_iter()
+            .filter(|dll| !file_non_empty(&rt_root.join(dll)) && !file_non_empty(&sys32.join(dll)))
+            .collect();
+        if !vc_missing.is_empty() {
+            missing.push(format!(
+                "Visual C++ Redistributable x64 (faltan: {}). Instala con: winget install --id Microsoft.VCRedist.2015+.x64  o  https://aka.ms/vs/17/release/vc_redist.x64.exe",
+                vc_missing.join(", ")
+            ));
+        }
+    }
+    missing
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EngineBackend {
@@ -103,7 +188,14 @@ fn default_true() -> bool {
 fn default_svicide_runtime_dir() -> String {
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
-            if dir.join("svicide-runtime.exe").is_file() || dir.join("build-info.json").is_file() {
+            if dir.join("victory-amd.exe").is_file()
+                || dir.join("svicide-runtime.exe").is_file()
+                || dir.join("build-info.json").is_file()
+            {
+                return dir.to_string_lossy().into_owned();
+            }
+            #[cfg(target_os = "windows")]
+            {
                 return dir.to_string_lossy().into_owned();
             }
         }
@@ -261,6 +353,13 @@ impl Default for SvicideConfig {
 }
 
 pub fn config_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let base = env::var("APPDATA")
+        .or_else(|_| env::var("LOCALAPPDATA"))
+        .or_else(|_| env::var("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    #[cfg(not(target_os = "windows"))]
     let base = env::var("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|_| env::var("HOME").map(|h| PathBuf::from(h).join(".config")))
@@ -271,9 +370,44 @@ pub fn config_dir() -> PathBuf {
 }
 
 pub fn default_svicide_data_dir() -> PathBuf {
-    env::var("HOME")
-        .map(|h| PathBuf::from(h).join(".local/share/svicide"))
-        .unwrap_or_else(|_| PathBuf::from("svicide-data"))
+    #[cfg(target_os = "windows")]
+    {
+        return env::var("LOCALAPPDATA")
+            .or_else(|_| env::var("APPDATA"))
+            .or_else(|_| env::var("USERPROFILE"))
+            .map(|h| PathBuf::from(h).join("sVIcide").join("data"))
+            .unwrap_or_else(|_| config_dir().join("data"));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        env::var("HOME")
+            .map(|h| PathBuf::from(h).join(".local/share/svicide"))
+            .unwrap_or_else(|_| PathBuf::from("svicide-data"))
+    }
+}
+
+pub fn open_url_in_os(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", url]);
+        apply_no_window(&mut c);
+        c
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut cmd = {
+        let mut c = Command::new("sh");
+        c.env_remove("LD_LIBRARY_PATH").args([
+            "-c",
+            "xdg-open \"$1\" >/dev/null 2>&1 || gio open \"$1\" >/dev/null 2>&1 || firefox \"$1\" >/dev/null 2>&1",
+            "_",
+            url,
+        ]);
+        c
+    };
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("No se pudo abrir {url}: {e}"))
 }
 
 pub fn open_path_in_os(path: &Path) -> Result<(), String> {
@@ -319,6 +453,9 @@ impl SvicideConfig {
         }
 
         if cfg.game_exe.is_empty() {
+            #[cfg(target_os = "windows")]
+            let home = env::var("USERPROFILE").unwrap_or_default();
+            #[cfg(not(target_os = "windows"))]
             let home = env::var("HOME").unwrap_or_default();
             let candidates = [
                 format!("{home}/Downloads/GTA6.Xbox.v1.0.2.1-CYBERLEEK/game_scarlett_master.exe"),
@@ -566,12 +703,12 @@ impl SvicideConfig {
 
     pub fn svicide_exe_path(&self) -> PathBuf {
         let dir = PathBuf::from(self.svicide_runtime_dir.trim());
-        let primary = dir.join("svicide-runtime.exe");
-        if primary.is_file() {
-            primary
+        let canonical = dir.join("victory-amd.exe");
+        if canonical.is_file() {
+            canonical
         } else {
-            let legacy = dir.join("victory-amd.exe");
-            if legacy.is_file() { legacy } else { primary }
+            let renamed = dir.join("svicide-runtime.exe");
+            if renamed.is_file() { renamed } else { canonical }
         }
     }
 
@@ -589,12 +726,29 @@ impl SvicideConfig {
 
     pub fn effective_cache_dir(&self) -> PathBuf {
         if self.cache_dir.trim().is_empty() {
-            env::var("HOME")
-                .map(|h| PathBuf::from(h).join(".cache/svicide"))
-                .unwrap_or_else(|_| config_dir().join("cache"))
+            #[cfg(target_os = "windows")]
+            {
+                return env::var("LOCALAPPDATA")
+                    .or_else(|_| env::var("APPDATA"))
+                    .or_else(|_| env::var("USERPROFILE"))
+                    .map(|h| PathBuf::from(h).join("sVIcide").join("cache"))
+                    .unwrap_or_else(|_| config_dir().join("cache"));
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                env::var("HOME")
+                    .map(|h| PathBuf::from(h).join(".cache/svicide"))
+                    .unwrap_or_else(|_| config_dir().join("cache"))
+            }
         } else {
             PathBuf::from(self.cache_dir.trim())
         }
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        let d = self.effective_data_dir().join("logs");
+        let _ = fs::create_dir_all(&d);
+        d
     }
 
     pub fn game_exe_exists(&self) -> bool {
@@ -603,12 +757,22 @@ impl SvicideConfig {
     }
 
     pub fn runner_script_path(&self) -> PathBuf {
-        match self.backend {
-            EngineBackend::SvicideRuntime => PathBuf::from(self.svicide_runtime_dir.trim()).join("linux/play.sh"),
-            EngineBackend::OrigLarp => self.larp_exe_path(),
-            EngineBackend::SvicideHybrid => env::var("HOME")
-                .map(|h| PathBuf::from(h).join("src/svicide/linux/run.sh"))
-                .unwrap_or_else(|_| PathBuf::from("linux/run.sh")),
+        #[cfg(target_os = "windows")]
+        {
+            match self.backend {
+                EngineBackend::SvicideRuntime | EngineBackend::SvicideHybrid => self.svicide_exe_path(),
+                EngineBackend::OrigLarp => self.larp_exe_path(),
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            match self.backend {
+                EngineBackend::SvicideRuntime => PathBuf::from(self.svicide_runtime_dir.trim()).join("linux/play.sh"),
+                EngineBackend::OrigLarp => self.larp_exe_path(),
+                EngineBackend::SvicideHybrid => env::var("HOME")
+                    .map(|h| PathBuf::from(h).join("src/svicide/linux/run.sh"))
+                    .unwrap_or_else(|_| PathBuf::from("linux/run.sh")),
+            }
         }
     }
 
@@ -775,90 +939,230 @@ impl SvicideConfig {
         sw.join(";")
     }
 
-    pub fn build_command(&self, prepare_only: bool) -> Result<Command, String> {
+    #[cfg(target_os = "windows")]
+    fn build_windows_engine_cmd(
+        &self,
+        prepare_only: bool,
+        game_path: &Path,
+        game_dir: &Path,
+        data_dir: &Path,
+        cache_dir: &Path,
+        runtime_log: &Path,
+    ) -> Result<Command, String> {
+        let rt_root = PathBuf::from(self.svicide_runtime_dir.trim());
+        let missing = check_windows_runtime_deps(&rt_root);
+        if !missing.is_empty() {
+            return Err(format!(
+                "Faltan dependencias en Windows:\n- {}",
+                missing.join("\n- ")
+            ));
+        }
+
+        let exe = self.svicide_exe_path();
+        let console_profile = if self.console_profile == "series-s" {
+            "series-s"
+        } else {
+            "series-x"
+        };
+
+        let mut c = Command::new(&exe);
+        c.current_dir(&rt_root);
+        apply_no_window(&mut c);
+
+        if prepare_only {
+            c.arg("prepare");
+        } else {
+            c.arg("run")
+                .arg(game_path)
+                .arg("--execute")
+                .args(["--console", console_profile]);
+            match self.vram_profile {
+                VramProfile::Vram8Gb => {
+                    c.args(["--stream-budget", "2200", "--card-budget", "6200"]);
+                }
+                VramProfile::Vram12Gb => {
+                    c.args(["--stream-budget", "6144", "--card-budget", "11264"]);
+                }
+                VramProfile::Unlimited => {}
+            }
+            if self.skip_intro {
+                c.args(["--", "-skipToIIS"]);
+            }
+        }
+
+        let raw_gd = game_dir.to_string_lossy().into_owned();
+        let gd_clean = if raw_gd.len() > 3 {
+            raw_gd.trim_end_matches(['\\', '/']).to_string()
+        } else {
+            raw_gd
+        };
+
+        c.env("BOGDY_CACHE_DIR", cache_dir)
+            .env("BOGDY_DATA_DIR", data_dir)
+            .env("BOGDY_GAME_DIR", &gd_clean)
+            .env("BOGDY_FSR_PATH", rt_root.join("fsr"))
+            .env("BOGDY_LOG_FILE", runtime_log)
+            .env("BOGDY_LOG", "info")
+            .env("BOGDY_REVERB_BYPASS", "1")
+            .env("BOGDY_PROMPTS", &self.prompts)
+            .env("BOGDY_PANEL_SCALE", format!("{:.2}", self.panel_scale))
+            .env("BOGDY_DS_TRIGGERS", (self.ds_triggers as u8).to_string())
+            .env("BOGDY_DS_HAPTICS", (self.ds_haptics as u8).to_string())
+            .env("BOGDY_DS_LIGHTBAR", (self.ds_lightbar as u8).to_string())
+            .env("BOGDY_MNK", (self.mnk_enabled as u8).to_string())
+            .env("BOGDY_CORE_THREADS", "main")
+            .env("BOGDY_DISPLAY_MODE", &self.display_mode)
+            .env("VICTORY_GAME_DIR", &gd_clean)
+            .env("VICTORY_PICTURE_MODE", console_profile)
+            .env("VICTORY_LAUNCHER_SWITCHES", self.build_launcher_switches())
+            .env("VICTORY_F10_START", self.build_f10_start_string())
+            .env("VICTORY_DISCORD_PRESENCE", if self.discord_presence { "1" } else { "0" })
+            .env("VICTORY_SKIP_INTRO", if self.skip_intro { "1" } else { "0" })
+            .env("VICTORY_NO_AUTO_DEPS", "1")
+            .env("LARP_OVERLAY_THEME", "suicide")
+            .env("LARP_DATA_DIR", data_dir)
+            .env("VODKA_DATA_DIR", data_dir)
+            .env("LARP_CACHE_DIR", cache_dir)
+            .env("LARP_THIN_BOOST", "highest")
+            .env("LARP_THIN_REWRITE_BOOST", "1");
+
+        let dlss_dir = rt_root.join("dlss");
+        if dlss_dir.is_dir() {
+            c.env("BOGDY_DLSS_PATH", dlss_dir);
+        }
+        if !self.resolution.trim().is_empty() {
+            c.env("BOGDY_RESOLUTION", self.resolution.trim());
+        }
+        if self.ray_tracing == "off" {
+            if self.rt_true_off {
+                c.env("BOGDY_RT", "off").env("VICTORY_RT_TRUE_OFF", "1");
+            } else {
+                c.env("BOGDY_RT", "hardware").env("BOGDY_RT_PRESET", "off");
+            }
+        } else {
+            c.env("BOGDY_RT", "hardware");
+        }
+        if self.vram_profile == VramProfile::Vram8Gb {
+            c.env("BOGDY_KEPT_MIPS_MB", "512")
+                .env("BOGDY_VRAM_TARGET_PCT", "85");
+        }
+        if !self.svicide_menu_f2 {
+            c.env("BOGDY_NO_MODS", "1");
+        }
+        Ok(c)
+    }
+
+    pub fn build_command_with_log(&self, prepare_only: bool) -> Result<(Command, String, PathBuf), String> {
         let game_path = PathBuf::from(self.game_exe.trim());
-        if self.game_exe.trim().is_empty() || !game_path.exists() {
+        if self.game_exe.trim().is_empty() || !game_path.is_file() {
             return Err("Selecciona un archivo game_scarlett_master.exe válido.".into());
         }
-        let game_dir = game_path.parent().unwrap_or_else(|| Path::new("."));
+        let game_dir = match game_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
         let _ = self.sync_all_ini_targets(game_dir);
 
         let data_dir = self.effective_data_dir();
         let cache_dir = self.effective_cache_dir();
+        let logs_dir = self.logs_dir();
         let _ = fs::create_dir_all(&data_dir);
         let _ = fs::create_dir_all(&cache_dir);
+        let _ = fs::create_dir_all(&logs_dir);
 
+        let mode_lbl = if prepare_only { "prepare" } else { "runtime" };
+        let runtime_log = logs_dir.join(format!("{}-{}.log", unix_ts(), mode_lbl));
+
+        let skip_runner_check = cfg!(target_os = "windows")
+            && matches!(
+                self.backend,
+                EngineBackend::SvicideRuntime | EngineBackend::SvicideHybrid
+            );
         let runner = self.runner_script_path();
-        if !runner.is_file() {
-            return Err(format!("No se encontró el ejecutable/script del motor en {}", runner.display()));
+        if !skip_runner_check && !runner.is_file() {
+            return Err(format!(
+                "No se encontró el ejecutable/script del motor en {}",
+                runner.display()
+            ));
         }
 
         let mut cmd = match self.backend {
-            EngineBackend::SvicideRuntime => {
-                let rt_root = PathBuf::from(self.svicide_runtime_dir.trim());
+            EngineBackend::SvicideRuntime | EngineBackend::SvicideHybrid => {
                 #[cfg(target_os = "windows")]
-                let mut c = {
-                    let exe = self.svicide_exe_path();
-                    let mut c = Command::new(exe);
-                    c.current_dir(&rt_root);
-                    if prepare_only {
-                        c.arg("prepare-shaders");
-                    } else {
-                        c.arg("run")
-                            .arg("--execute")
-                            .args(["--console", &self.console_profile])
-                            .arg(&game_path);
-                        if self.skip_intro {
-                            c.args(["--", "-skipToIIS"]);
-                        }
-                    }
-                    c
-                };
+                {
+                    self.build_windows_engine_cmd(
+                        prepare_only,
+                        &game_path,
+                        game_dir,
+                        &data_dir,
+                        &cache_dir,
+                        &runtime_log,
+                    )?
+                }
                 #[cfg(not(target_os = "windows"))]
-                let mut c = {
-                    let mut c = Command::new("bash");
-                    c.current_dir(&rt_root).arg(&runner);
-                    if prepare_only {
-                        c.arg("--prepare");
+                {
+                    match self.backend {
+                        EngineBackend::SvicideRuntime => {
+                            let rt_root = PathBuf::from(self.svicide_runtime_dir.trim());
+                            let mut c = Command::new("bash");
+                            c.current_dir(&rt_root).arg(&runner);
+                            if prepare_only {
+                                c.arg("--prepare");
+                            }
+                            if !self.skip_intro {
+                                c.arg("--intro");
+                            }
+                            c.args(["--console", &self.console_profile]).arg(game_dir);
+                            c.env("VICTORY_GAME_DIR", game_dir)
+                                .env("VICTORY_LINUX_DATA", &data_dir)
+                                .env("VICTORY_LINUX_CACHE", &cache_dir)
+                                .env("VICTORY_PICTURE_MODE", &self.console_profile)
+                                .env("VICTORY_LAUNCHER_SWITCHES", self.build_launcher_switches())
+                                .env("VICTORY_F10_START", self.build_f10_start_string())
+                                .env("VICTORY_DISCORD_PRESENCE", if self.discord_presence { "1" } else { "0" })
+                                .env("VICTORY_SKIP_INTRO", if self.skip_intro { "1" } else { "0" })
+                                .env("VICTORY_NO_AUTO_DEPS", "1")
+                                .env("BOGDY_PROMPTS", &self.prompts)
+                                .env("BOGDY_PANEL_SCALE", format!("{:.2}", self.panel_scale))
+                                .env("BOGDY_DS_TRIGGERS", (self.ds_triggers as u8).to_string())
+                                .env("BOGDY_DS_HAPTICS", (self.ds_haptics as u8).to_string())
+                                .env("BOGDY_DS_LIGHTBAR", (self.ds_lightbar as u8).to_string())
+                                .env("BOGDY_MNK", (self.mnk_enabled as u8).to_string())
+                                .env("BOGDY_CORE_THREADS", "main")
+                                .env("LARP_OVERLAY_THEME", "suicide")
+                                .env("LARP_DATA_DIR", &data_dir)
+                                .env("VODKA_DATA_DIR", &data_dir)
+                                .env("LARP_CACHE_DIR", &cache_dir)
+                                .env("LARP_THIN_BOOST", "highest")
+                                .env("LARP_THIN_REWRITE_BOOST", "1")
+                                .env("BOGDY_DISPLAY_MODE", &self.display_mode);
+                            if !self.svicide_menu_f2 {
+                                c.env("BOGDY_NO_MODS", "1");
+                            }
+                            if self.rt_true_off && self.ray_tracing == "off" {
+                                c.env("VICTORY_RT_TRUE_OFF", "1");
+                            }
+                            c
+                        }
+                        EngineBackend::SvicideHybrid => {
+                            let home = env::var("HOME").unwrap_or_else(|_| ".".into());
+                            let base_dir = PathBuf::from(&home).join("src/svicide");
+                            let mut c = Command::new("bash");
+                            c.current_dir(&base_dir)
+                                .env("WINEPREFIX", format!("{home}/.local/share/wineprefixes/svicide"))
+                                .arg(&runner);
+                            if prepare_only {
+                                c.arg("--prepare").arg("balanced").arg(&game_path);
+                            } else {
+                                c.arg(&game_path)
+                                    .arg("--")
+                                    .args(["--console", &self.console_profile]);
+                            }
+                            c
+                        }
+                        EngineBackend::OrigLarp => unreachable!(),
                     }
-                    if !self.skip_intro {
-                        c.arg("--intro");
-                    }
-                    c.args(["--console", &self.console_profile]).arg(game_dir);
-                    c
-                };
-
-                c.env("VICTORY_GAME_DIR", game_dir)
-                    .env("VICTORY_LINUX_DATA", &data_dir)
-                    .env("VICTORY_LINUX_CACHE", &cache_dir)
-                    .env("VICTORY_PICTURE_MODE", &self.console_profile)
-                    .env("VICTORY_LAUNCHER_SWITCHES", self.build_launcher_switches())
-                    .env("VICTORY_F10_START", self.build_f10_start_string())
-                    .env("VICTORY_DISCORD_PRESENCE", if self.discord_presence { "1" } else { "0" })
-                    .env("VICTORY_SKIP_INTRO", if self.skip_intro { "1" } else { "0" })
-                    .env("VICTORY_NO_AUTO_DEPS", "1")
-                    .env("BOGDY_PROMPTS", &self.prompts)
-                    .env("BOGDY_PANEL_SCALE", format!("{:.2}", self.panel_scale))
-                    .env("BOGDY_DS_TRIGGERS", (self.ds_triggers as u8).to_string())
-                    .env("BOGDY_DS_HAPTICS", (self.ds_haptics as u8).to_string())
-                    .env("BOGDY_DS_LIGHTBAR", (self.ds_lightbar as u8).to_string())
-                    .env("BOGDY_MNK", (self.mnk_enabled as u8).to_string())
-                    .env("BOGDY_CORE_THREADS", "main")
-                    .env("LARP_OVERLAY_THEME", "suicide")
-                    .env("LARP_DATA_DIR", &data_dir)
-                    .env("VODKA_DATA_DIR", &data_dir)
-                    .env("LARP_CACHE_DIR", &cache_dir)
-                    .env("LARP_THIN_BOOST", "highest")
-                    .env("LARP_THIN_REWRITE_BOOST", "1")
-                    .env("BOGDY_DISPLAY_MODE", &self.display_mode);
-
-                if !self.svicide_menu_f2 {
-                    c.env("BOGDY_NO_MODS", "1");
                 }
-                if self.rt_true_off && self.ray_tracing == "off" {
-                    c.env("VICTORY_RT_TRUE_OFF", "1");
-                }
-                c
             }
             EngineBackend::OrigLarp => {
                 let bin_dir = PathBuf::from(self.larp_bin_dir.trim());
@@ -885,6 +1189,7 @@ impl SvicideConfig {
                 let c = {
                     let mut c = Command::new(&runner);
                     c.current_dir(&bin_dir).args(&larp_args);
+                    apply_no_window(&mut c);
                     c
                 };
                 #[cfg(not(target_os = "windows"))]
@@ -898,38 +1203,6 @@ impl SvicideConfig {
                         .env("PROTONPATH", "Proton - Experimental");
                     c
                 };
-                c
-            }
-            EngineBackend::SvicideHybrid => {
-                #[cfg(target_os = "windows")]
-                let mut c = {
-                    let rt_root = PathBuf::from(self.svicide_runtime_dir.trim());
-                    let mut c = Command::new(self.svicide_exe_path());
-                    c.current_dir(&rt_root);
-                    if prepare_only {
-                        c.arg("prepare-shaders");
-                    } else {
-                        c.arg("run").arg("--execute").args(["--console", &self.console_profile]).arg(&game_path);
-                    }
-                    c
-                };
-                #[cfg(not(target_os = "windows"))]
-                let mut c = {
-                    let home = env::var("HOME").unwrap_or_else(|_| ".".into());
-                    let base_dir = PathBuf::from(&home).join("src/svicide");
-                    let mut c = Command::new("bash");
-                    c.current_dir(&base_dir)
-                        .env("WINEPREFIX", format!("{home}/.local/share/wineprefixes/svicide"))
-                        .arg(&runner);
-                    c
-                };
-                if prepare_only {
-                    c.arg("--prepare").arg("balanced").arg(&game_path);
-                } else {
-                    c.arg(&game_path)
-                        .arg("--")
-                        .args(["--console", &self.console_profile]);
-                }
                 c
             }
         };
@@ -951,7 +1224,17 @@ impl SvicideConfig {
             }
         }
 
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        Ok(cmd)
+        let prog = cmd.get_program().to_string_lossy().into_owned();
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let cwd = cmd
+            .get_current_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| ".".into());
+        let cmd_desc = format!("cwd={cwd} | {prog} {}", args.join(" "));
+
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        Ok((cmd, cmd_desc, runtime_log))
     }
 }

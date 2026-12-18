@@ -57,8 +57,11 @@ impl DownloaderController {
             }
             let res: Result<(), String> = (|| {
                 let total_bytes = probe_content_length(&url);
-                let mut child = Command::new("curl")
+                let mut cmd = Command::new("curl");
+                crate::config::apply_no_window(&mut cmd);
+                let mut child = cmd
                     .args(["-fsSL", &url])
+                    .stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .spawn()
@@ -119,7 +122,15 @@ impl DownloaderController {
 }
 
 fn probe_content_length(url: &str) -> Option<u64> {
-    let out = Command::new("curl").args(["-fsSLI", "--max-time", "8", url]).stdout(Stdio::piped()).stderr(Stdio::null()).output().ok()?;
+    let mut cmd = Command::new("curl");
+    crate::config::apply_no_window(&mut cmd);
+    let out = cmd
+        .args(["-fsSLI", "--max-time", "8", url])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
     if !out.status.success() { return None; }
     let mut len = None;
     for line in BufReader::new(out.stdout.as_slice()).lines().map_while(Result::ok) {
@@ -132,16 +143,6 @@ fn probe_content_length(url: &str) -> Option<u64> {
     len
 }
 
-pub fn check_missing_requirements(base_dir: &Path) -> Vec<MissingRequirement> {
-    let mut missing = Vec::new();
-    if !base_dir.join("d3dcompiler_47.dll").exists() {
-        missing.push(MissingRequirement {
-            id: "d3dcompiler_47",
-            label: "d3dcompiler_47.dll",
-            reason: "Necesario para compilar shaders y gráficos en el runtime.",
-            download_url: "https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/1.621.0",
-            destination_rel: "d3dcompiler_47.dll",
-        });
-    }
-    missing
+pub fn check_missing_requirements(_base_dir: &Path) -> Vec<MissingRequirement> {
+    Vec::new()
 }
